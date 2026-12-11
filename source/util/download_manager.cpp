@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cctype>
 #include <vector>
 
@@ -45,6 +46,36 @@ u64 speed_last_time = 0;
 u64 speed_last_bytes = 0;
 
 std::string download_dir() { return std::string("sdmc:") + DEF_MAIN_DIR + "downloads/"; }
+
+std::string part_name_for(const std::string &id) { return ".part - " + id + ".mp4"; }
+
+std::string part_path_for(const std::string &id) { return download_dir() + part_name_for(id); }
+
+u64 file_size(const std::string &path) {
+	struct stat st;
+	if (stat(path.c_str(), &st) != 0) {
+		return 0;
+	}
+	return (u64)st.st_size;
+}
+
+// One part file at a time. A part is only useful for the video that asked for
+// it now, and the SD card must not fill up with forgotten pieces.
+void remove_other_parts(const std::string &keep_name) {
+	DIR *dir = opendir(download_dir().c_str());
+	if (!dir) {
+		return;
+	}
+	struct dirent *entry;
+	while ((entry = readdir(dir))) {
+		std::string name = entry->d_name;
+		if (name.rfind(".part", 0) != 0 || name == keep_name) {
+			continue;
+		}
+		remove((download_dir() + name).c_str());
+	}
+	closedir(dir);
+}
 
 bool ends_with(const std::string &str, const std::string &suffix) {
 	return str.size() >= suffix.size() && str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -98,19 +129,99 @@ void set_error(const std::string &id, const std::string &message) {
 	var_need_refresh = true;
 }
 
-size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata) {
-	FILE *fp = (FILE *)userdata;
-	size_t written = fwrite(ptr, size, nmemb, fp);
-	done_bytes += written * size;
-	return written * size;
+struct AttemptContext {
+	FILE *fp = NULL;
+	const char *path = NULL;
+	u64 resume_from = 0;
+	u64 body_bytes = 0;
+	long status = 0;
+	bool open_failed = false;
+	bool write_error = false;
+	bool range_seen = false;
+	u64 range_start = 0;
+};
+
+bool header_name_is(const std::string &line, const char *name) {
+	size_t len = strlen(name);
+	if (line.size() < len) {
+		return false;
+	}
+	for (size_t i = 0; i < len; i++) {
+		if (tolower((unsigned char)line[i]) != tolower((unsigned char)name[i])) {
+			return false;
+		}
+	}
+	return line.size() == len || line[len] == ':';
 }
 
-int progress_callback(void *, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
+size_t header_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
+	AttemptContext *ctx = (AttemptContext *)userdata;
+	std::string line(buffer, size * nitems);
+
+	if (line.compare(0, 5, "HTTP/") == 0) {
+		// "HTTP/1.1 206" and "HTTP/2 200" both have a space before the code.
+		const char *space = strchr(line.c_str(), ' ');
+		if (space) {
+			long code = strtol(space + 1, NULL, 10);
+			if (code > 0) {
+				ctx->status = code;
+			}
+		}
+	} else if (header_name_is(line, "Content-Range")) {
+		const char *p = strchr(line.c_str(), ':');
+		if (p) {
+			p++;
+			while (*p == ' ') {
+				p++;
+			}
+			if (strncmp(p, "bytes", 5) == 0) {
+				p += 5;
+				while (*p == ' ') {
+					p++;
+				}
+				if (*p != '*') {
+					ctx->range_seen = true;
+					ctx->range_start = (u64)strtoull(p, NULL, 10);
+				}
+			}
+		}
+	}
+	return line.size();
+}
+
+size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata) {
+	AttemptContext *ctx = (AttemptContext *)userdata;
+	size_t bytes = size * nmemb;
+
+	// A 403 page is not video data. Do not mix it into the part file.
+	if (ctx->status != 200 && ctx->status != 206) {
+		return bytes;
+	}
+	if (!ctx->fp) {
+		// 206 continues the part file. 200 means the server sent the whole
+		// file, so start the part again.
+		ctx->fp = fopen(ctx->path, ctx->status == 206 ? "ab" : "wb");
+		if (!ctx->fp) {
+			ctx->open_failed = true;
+			return 0;
+		}
+	}
+	size_t written = fwrite(ptr, 1, bytes, ctx->fp);
+	if (written > 0) {
+		ctx->body_bytes += written;
+		done_bytes += written;
+	}
+	return written;
+}
+
+int progress_callback(void *userdata, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
+	AttemptContext *ctx = (AttemptContext *)userdata;
+	u64 base = ctx->resume_from;
 	if (dlnow >= 0) {
-		done_bytes = dltotal > 0 ? std::min<u64>(dlnow, dltotal) : (u64)dlnow;
+		done_bytes = dltotal > 0 ? std::min<u64>(base + (u64)dlnow, base + (u64)dltotal) : base + (u64)dlnow;
 	}
 	if (dltotal > 0) {
-		total_bytes = dltotal;
+		total_bytes = base + (u64)dltotal;
 	}
 	u64 now = osGetTime();
 	if (speed_last_time == 0) {
@@ -134,28 +245,33 @@ int progress_callback(void *, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, 
 struct DownloadAttempt {
 	bool success = false;
 	bool canceled = false;
+	bool restart_needed = false;
 	long status_code = 0;
+	u64 resume_from = 0;
 	std::string error;
 };
 
-DownloadAttempt download_from_url(const std::string &url, const std::string &tmp_path) {
+DownloadAttempt download_once(const std::string &url, const std::string &tmp_path, u64 resume_from) {
 	DownloadAttempt attempt;
 
-	done_bytes = 0;
+	// The part file is the only truth about how much data we already have.
+	if (resume_from > 0 && file_size(tmp_path) != resume_from) {
+		resume_from = 0;
+	}
+	attempt.resume_from = resume_from;
+
+	done_bytes = resume_from;
 	total_bytes = 0;
 	speed_bytes_per_sec = 0;
 	speed_last_time = 0;
-	speed_last_bytes = 0;
+	speed_last_bytes = resume_from;
 
-	FILE *fp = fopen(tmp_path.c_str(), "wb");
-	if (!fp) {
-		attempt.error = "Cannot open a file on the SD card";
-		return attempt;
-	}
+	AttemptContext ctx;
+	ctx.path = tmp_path.c_str();
+	ctx.resume_from = resume_from;
 
 	CURL *curl = curl_easy_init();
 	if (!curl) {
-		fclose(fp);
 		attempt.error = "curl_easy_init() failed";
 		return attempt;
 	}
@@ -171,57 +287,89 @@ DownloadAttempt download_from_url(const std::string &url, const std::string &tmp
 	curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 102400L);
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, USER_AGENT);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
-	curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
+	curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_callback);
+	curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
 	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress_callback);
+	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer);
+	if (resume_from > 0) {
+		curl_easy_setopt(curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)resume_from);
+	}
 
 	CURLcode curl_result = curl_easy_perform(curl);
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &attempt.status_code);
 	curl_easy_cleanup(curl);
 
-	attempt.canceled = cancel_request || thread_exit;
-	bool write_error = ferror(fp) != 0;
-	if (fclose(fp) != 0) {
-		write_error = true;
+	if (ctx.fp) {
+		if (fflush(ctx.fp) != 0 || ferror(ctx.fp)) {
+			ctx.write_error = true;
+		}
+		if (fclose(ctx.fp) != 0) {
+			ctx.write_error = true;
+		}
 	}
 
+	attempt.canceled = cancel_request || thread_exit;
 	if (attempt.canceled) {
-		remove(tmp_path.c_str());
+		return attempt;
+	}
+	if (ctx.open_failed) {
+		attempt.error = "Cannot open a file on the SD card";
+		return attempt;
+	}
+	if (attempt.status_code != 200 && attempt.status_code != 206) {
+		if (attempt.status_code == 416 && resume_from > 0) {
+			// The part file is already at the end. Start the file again.
+			attempt.restart_needed = true;
+			return attempt;
+		}
+		attempt.error = "The server returned HTTP " + std::to_string(attempt.status_code);
+		return attempt;
+	}
+	if (curl_result == CURLE_RANGE_ERROR) {
+		// The server did not send the range we asked for.
+		attempt.restart_needed = true;
 		return attempt;
 	}
 	if (curl_result != CURLE_OK) {
 		attempt.error = error_buffer[0] ? error_buffer : curl_easy_strerror(curl_result);
-		remove(tmp_path.c_str());
 		return attempt;
 	}
-	if (attempt.status_code != 200 && attempt.status_code != 206) {
-		attempt.error = "The server returned HTTP " + std::to_string(attempt.status_code);
-		remove(tmp_path.c_str());
-		return attempt;
-	}
-	if (write_error) {
+	if (ctx.write_error) {
 		attempt.error = "Could not write the file on the SD card";
-		remove(tmp_path.c_str());
 		return attempt;
 	}
-	if (done_bytes == 0) {
-		struct stat st;
-		if (stat(tmp_path.c_str(), &st) == 0 && st.st_size > 0) {
-			done_bytes = st.st_size;
+	if (resume_from > 0) {
+		if (ctx.range_seen && ctx.range_start != resume_from) {
+			attempt.restart_needed = true;
+			return attempt;
+		}
+		if (ctx.body_bytes == 0) {
+			attempt.error = "The server sent no data to continue the download";
+			return attempt;
 		}
 	}
-	if (done_bytes == 0) {
+	if (ctx.body_bytes == 0) {
 		attempt.error = "The downloaded file is empty";
-		remove(tmp_path.c_str());
 		return attempt;
 	}
 
 	attempt.success = true;
+	return attempt;
+}
+
+DownloadAttempt download_from_url(const std::string &url, const std::string &tmp_path, u64 resume_from) {
+	DownloadAttempt attempt = download_once(url, tmp_path, resume_from);
+	if (attempt.restart_needed) {
+		remove(tmp_path.c_str());
+		attempt = download_once(url, tmp_path, 0);
+	}
 	return attempt;
 }
 
@@ -240,22 +388,26 @@ void run_download(const DownloadJob &job) {
 	}
 	std::string name = make_safe_name(job.title.empty() ? "video" : job.title) + " [" + id + "].mp4";
 	std::string final_path = download_dir() + name;
-	std::string tmp_path = download_dir() + ".part - " + id + ".mp4";
+	std::string tmp_path = part_path_for(id);
 
 	state_lock.lock();
 	current_tmp_path = tmp_path;
 	current_job = job;
 	state_lock.unlock();
 
-	remove(tmp_path.c_str());
+	remove_other_parts(part_name_for(id));
 
+	u64 resume_from = file_size(tmp_path);
 	DownloadAttempt attempt;
 	if (!job.url.empty()) {
-		attempt = download_from_url(job.url, tmp_path);
+		attempt = download_from_url(job.url, tmp_path, resume_from);
 		if (attempt.success) {
 			goto finalize;
 		}
 		if (attempt.canceled) {
+			if (!thread_exit) {
+				remove(tmp_path.c_str());
+			}
 			set_error("", "");
 			return;
 		}
@@ -280,8 +432,12 @@ void run_download(const DownloadJob &job) {
 			return;
 		}
 
-		attempt = download_from_url(fallback_url, tmp_path);
+		resume_from = file_size(tmp_path);
+		attempt = download_from_url(fallback_url, tmp_path, resume_from);
 		if (attempt.canceled) {
+			if (!thread_exit) {
+				remove(tmp_path.c_str());
+			}
 			set_error("", "");
 			return;
 		}
@@ -293,16 +449,18 @@ void run_download(const DownloadJob &job) {
 
 finalize:
 	{
-		u64 size = done_bytes;
+		u64 size = file_size(tmp_path);
 		if (size == 0) {
-			struct stat st;
-			if (stat(tmp_path.c_str(), &st) == 0 && st.st_size > 0) {
-				size = st.st_size;
-			}
+			size = done_bytes;
 		}
 		if (size == 0) {
 			remove(tmp_path.c_str());
 			set_error(id, "The downloaded file is empty");
+			return;
+		}
+		if (attempt.resume_from > 0 && total_bytes > 0 && size != total_bytes) {
+			// Keep the part file. The next try continues from it.
+			set_error(id, "The download stopped before the end. Try again to continue it.");
 			return;
 		}
 
@@ -368,18 +526,7 @@ bool DownloadManager_init(void) {
 		return true;
 	}
 	mkdir(download_dir().c_str(), 0777);
-	// Remove pieces from an earlier run that stopped while it was downloading.
-	DIR *dir = opendir(download_dir().c_str());
-	if (dir) {
-		struct dirent *entry;
-		while ((entry = readdir(dir))) {
-			std::string name = entry->d_name;
-			if (name.rfind(".part", 0) == 0) {
-				remove((download_dir() + name).c_str());
-			}
-		}
-		closedir(dir);
-	}
+	// Part files stay on the card, so the next try continues the download.
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 	thread_exit = false;
 	worker_thread = threadCreate(worker_thread_func, NULL, DEF_STACKSIZE, DEF_THREAD_PRIORITY_NORMAL, 0, false);
@@ -405,9 +552,7 @@ void DownloadManager_exit(void) {
 	worker_thread = 0;
 
 	state_lock.lock();
-	if (!current_tmp_path.empty()) {
-		remove(current_tmp_path.c_str());
-	}
+	// Keep the part file. The next start continues the download from it.
 	current_tmp_path.clear();
 	state_lock.unlock();
 }
@@ -538,6 +683,7 @@ bool DownloadManager_delete_file(const std::string &video_id) {
 		}
 	}
 	bool ok = remove(path.c_str()) == 0;
+	remove(part_path_for(make_safe_id(video_id)).c_str());
 	DownloadManager_invalidate_cache();
 	var_need_refresh = true;
 	return ok;

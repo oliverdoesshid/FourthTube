@@ -6,7 +6,8 @@
  * sdmc:/3ds/FourthTube/downloads/.
  *
  * One download runs at a time. The worker thread writes the data straight to
- * the SD card, so a long video does not use the RAM.
+ * the SD card, so a long video does not use the RAM. When a download stops
+ * early, the part file stays, and the next try continues from it.
  */
 
 bool DownloadManager_init(void);
