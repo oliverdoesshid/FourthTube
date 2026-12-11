@@ -109,6 +109,7 @@ class NetworkDecoderFFmpegIOData {
   public:
 	bool video_audio_separate = false;
 	bool audio_only = false;
+	bool local_file = false; // when true, the streams come from files on the SD card, not from NetworkStream
 	NetworkStream *network_stream[2] = {NULL, NULL};
 	std::pair<NetworkDecoder *, NetworkStream *> *opaque[2] = {NULL, NULL};
 	AVFormatContext *format_context[2] = {NULL, NULL};
@@ -120,6 +121,8 @@ class NetworkDecoderFFmpegIOData {
 	Result_with_string init_(int type, NetworkDecoder *parent_decoder);
 	Result_with_string init(NetworkStream *video_stream, NetworkStream *audio_stream, NetworkDecoder *parent_decoder);
 	Result_with_string init(NetworkStream *both_stream, NetworkDecoder *parent_decoder);
+	Result_with_string init_local(const std::string &video_path, const std::string &audio_path,
+	                              NetworkDecoder *parent_decoder);
 	void deinit_(int type, bool deinit_stream);
 	void deinit(bool deinit_stream);
 	Result_with_string reinit();

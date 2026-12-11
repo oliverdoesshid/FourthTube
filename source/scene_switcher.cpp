@@ -6,7 +6,9 @@
 #include "scenes/about.hpp"
 #include "scenes/setting_menu.hpp"
 #include "scenes/watch_history.hpp"
+#include "scenes/downloads.hpp"
 #include "scenes/home.hpp"
+#include "util/download_manager.hpp"
 #include "network_decoder/network_io.hpp"
 #include "network_decoder/thumbnail_loader.hpp"
 #include "util/async_task.hpp"
@@ -141,6 +143,7 @@ void Menu_init(void) {
 
 	Sem_init();
 	Sem_suspend();
+	DownloadManager_init();
 	VideoPlayer_init();
 	VideoPlayer_suspend();
 	Channel_init();
@@ -149,6 +152,8 @@ void Menu_init(void) {
 	About_suspend();
 	History_init();
 	History_suspend();
+	Downloads_init();
+	Downloads_suspend();
 	Search_init();
 	Search_suspend();
 	// add here
@@ -172,12 +177,14 @@ void Menu_exit(void) {
 
 	menu_thread_run = false;
 
+	DownloadManager_exit();
 	VideoPlayer_exit();
 	Channel_exit();
 	Search_exit();
 	Sem_exit();
 	About_exit();
 	History_exit();
+	Downloads_exit();
 	Home_exit();
 	// add here
 
@@ -286,6 +293,8 @@ bool Menu_main(void) {
 		About_draw();
 	} else if (global_current_scene == SceneType::HISTORY) {
 		History_draw();
+	} else if (global_current_scene == SceneType::DOWNLOADS) {
+		Downloads_draw();
 	} else if (global_current_scene == SceneType::HOME) {
 		Home_draw();
 	}
@@ -304,6 +313,8 @@ bool Menu_main(void) {
 			About_suspend();
 		} else if (global_current_scene == SceneType::HISTORY) {
 			History_suspend();
+		} else if (global_current_scene == SceneType::DOWNLOADS) {
+			Downloads_suspend();
 		} else if (global_current_scene == SceneType::HOME) {
 			Home_suspend();
 		}
@@ -357,6 +368,8 @@ bool Menu_main(void) {
 			About_resume(arg);
 		} else if (global_current_scene == SceneType::HISTORY) {
 			History_resume(arg);
+		} else if (global_current_scene == SceneType::DOWNLOADS) {
+			Downloads_resume(arg);
 		} else if (global_current_scene == SceneType::HOME) {
 			Home_resume(arg);
 		}

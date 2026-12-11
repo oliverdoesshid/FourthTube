@@ -1,5 +1,7 @@
 #include "headers.hpp"
 #include "network_downloader.hpp"
+#include <curl/curl.h>
+#include <cstdlib>
 #include "network_io.hpp"
 
 #define MAX_CACHE_BLOCKS                                                                                               \
@@ -73,6 +75,106 @@ void NetworkStream::set_data(u64 block, std::vector<u8> data) {
 	}
 	downloaded_data_lock.unlock();
 }
+static constexpr const char *STREAM_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 11; Pixel 3a) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/83.0.4103.101 Mobile Safari/537.36";
+
+struct ContentLengthInfo {
+	int64_t total = -1;
+};
+
+static size_t content_length_header_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
+	size_t len = size * nitems;
+	std::string line(buffer, len);
+	for (auto &c : line) {
+		c = (char)tolower((unsigned char)c);
+	}
+	ContentLengthInfo *info = (ContentLengthInfo *)userdata;
+	if (line.rfind("content-range:", 0) == 0) {
+		auto slash = line.find('/');
+		if (slash != std::string::npos) {
+			long long total = strtoll(line.c_str() + slash + 1, NULL, 10);
+			if (total > 0) {
+				info->total = total;
+			}
+		}
+	} else if (line.rfind("content-length:", 0) == 0) {
+		long long total = strtoll(line.c_str() + 15, NULL, 10);
+		if (total > 0 && info->total < 0) {
+			info->total = total;
+		}
+	}
+	return len;
+}
+
+static size_t stop_body_callback(char *, size_t, size_t, void *) { return 0; }
+
+// Returns the size of the file, or -1 when the server does not tell it.
+static int64_t fetch_stream_length(const std::string &url) {
+	// Try HEAD first.
+	{
+		CURL *curl = curl_easy_init();
+		if (curl) {
+			curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+			curl_easy_setopt(curl, CURLOPT_USERAGENT, STREAM_USER_AGENT);
+			curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+			curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+			curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+			curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+			curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+			curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
+			curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+			curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+			CURLcode result = curl_easy_perform(curl);
+			long status_code = 0;
+			double length = -1;
+			curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status_code);
+			curl_easy_getinfo(curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD, &length);
+			curl_easy_cleanup(curl);
+			if (result == CURLE_OK && status_code == 200 && length > 0) {
+				return (int64_t)length;
+			}
+		}
+	}
+
+	// Some servers reject HEAD. Ask for one byte and read the total from the headers.
+	{
+		CURL *curl = curl_easy_init();
+		if (!curl) {
+			return -1;
+		}
+		ContentLengthInfo info;
+		curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+		curl_easy_setopt(curl, CURLOPT_USERAGENT, STREAM_USER_AGENT);
+		curl_easy_setopt(curl, CURLOPT_RANGE, "0-0");
+		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+		curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+		curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, content_length_header_callback);
+		curl_easy_setopt(curl, CURLOPT_HEADERDATA, &info);
+		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stop_body_callback);
+		curl_easy_perform(curl);
+		curl_easy_cleanup(curl);
+		return info.total;
+	}
+}
+
+NetworkStream::NetworkStream(std::string url, int64_t len, bool whole_download, NetworkSessionList *session_list)
+    : url(url), whole_download(whole_download), session_list(session_list) {
+	if (len < 0 && !whole_download) {
+		len = fetch_stream_length(this->url);
+		if (len < 0) {
+			logger.error("net/stream", "could not get the size of the stream");
+		}
+	}
+	this->len = len < 0 ? 0 : len;
+	this->block_num = get_block_num(this->len);
+}
+
 double NetworkStream::get_download_percentage() {
 	downloaded_data_lock.lock();
 	double res = (double)downloaded_data.size() * BLOCK_SIZE / len * 100;

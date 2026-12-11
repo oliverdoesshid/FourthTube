@@ -7,6 +7,7 @@ enum class SceneType {
 	CHANNEL,
 	ABOUT,
 	HISTORY,
+	DOWNLOADS,
 	HOME,
 	// used for intent
 	NO_CHANGE,

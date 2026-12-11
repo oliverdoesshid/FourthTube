@@ -173,6 +173,69 @@ Result_with_string NetworkMultipleDecoder::init(std::string both_url, NetworkStr
 	return init(both_url, both_url, downloader, fragment_len, adjust_timestamp, request_hw_decoder);
 }
 
+Result_with_string NetworkMultipleDecoder::init_local(const std::string &video_path, const std::string &audio_path,
+                                                      bool request_hw_decoder) {
+	Result_with_string result;
+
+	if (inited) {
+		logger.caution("net/mul-dec", "double init, deiniting...");
+		deinit();
+	}
+
+	initer_stop_request = true;
+	while (!initer_stopping) {
+		usleep(10000);
+	}
+
+	video_audio_separate = (video_path != audio_path);
+	is_livestream = false;
+	fragment_len = -1;
+	downloader = NULL;
+	error_count.clear();
+	adjust_timestamp = false;
+
+	if (request_hw_decoder) {
+		init_mvd();
+	}
+
+	NetworkDecoderFFmpegIOData tmp_ffmpeg_data;
+	result = tmp_ffmpeg_data.init_local(video_path, audio_path, &decoder);
+	if (result.code != 0) {
+		goto cleanup;
+	}
+	fragments[0] = tmp_ffmpeg_data;
+	decoder.change_ffmpeg_io_data(fragments[0], 0);
+	result = decoder.init(request_hw_decoder);
+	if (result.code != 0) {
+		goto cleanup;
+	}
+	// A network read may have stopped with this flag set. Local files must never reinit a network stream.
+	need_reinit = false;
+	result = decoder.init_filter();
+	if (result.code != 0) {
+		goto cleanup;
+	}
+
+	seq_using = 0;
+	seq_num = 1;
+	seq_head = 0;
+	seq_buffered_head = 1;
+	duration_first_fragment = tmp_ffmpeg_data.get_duration();
+	inited = true;
+
+	initer_stop_request = false;
+	while (initer_stopping && !initer_exit_request) {
+		usleep(10000);
+	}
+
+	return result;
+
+cleanup:
+	tmp_ffmpeg_data.deinit(false);
+	decoder.deinit_filter();
+	return result;
+}
+
 void NetworkMultipleDecoder::check_filter_update() {
 	if (filter_update_request) {
 		filter_update_request = false;

@@ -16,7 +16,7 @@ void NetworkDecoderFFmpegIOData::deinit_(int type, bool deinit_stream) {
 	}
 	av_freep(&io_context[type]);
 	avformat_close_input(&format_context[type]);
-	if (deinit_stream) {
+	if (deinit_stream && network_stream[type]) { // local files have no network stream
 		network_stream[type]->quit_request = true;
 		network_stream[type] = NULL;
 	}
@@ -243,6 +243,80 @@ Result_with_string NetworkDecoderFFmpegIOData::init(NetworkStream *video_stream,
 Result_with_string NetworkDecoderFFmpegIOData::init(NetworkStream *both_stream, NetworkDecoder *parent_decoder) {
 	return init(both_stream, both_stream, parent_decoder);
 }
+Result_with_string NetworkDecoderFFmpegIOData::init_local(const std::string &video_path, const std::string &audio_path,
+                                                         NetworkDecoder *parent_decoder) {
+	Result_with_string result;
+	int ffmpeg_result;
+
+	local_file = true;
+	video_audio_separate = (video_path != audio_path);
+	this->parent_decoder = parent_decoder;
+
+	int open_num = video_audio_separate ? 2 : 1;
+	for (int i = 0; i < open_num; i++) {
+		int type = video_audio_separate ? i : BOTH;
+		const std::string &path =
+		    video_audio_separate ? (type == VIDEO ? video_path : audio_path) : video_path;
+
+		ffmpeg_result = avformat_open_input(&format_context[type], path.c_str(), NULL, NULL);
+		if (ffmpeg_result != 0) {
+			result.code = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS;
+			result.string = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS_STR;
+			result.error_description = "avformat_open_input() failed for " + path + " : " +
+			                           std::to_string(ffmpeg_result);
+			return result;
+		}
+		ffmpeg_result = avformat_find_stream_info(format_context[type], NULL);
+		if (ffmpeg_result < 0) {
+			result.code = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS;
+			result.string = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS_STR;
+			result.error_description = "avformat_find_stream_info() failed for " + path + " : " +
+			                           std::to_string(ffmpeg_result);
+			return result;
+		}
+	}
+
+	if (video_audio_separate) {
+		for (int type = 0; type < 2; type++) {
+			if (format_context[type]->nb_streams != 1) {
+				result.code = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS;
+				result.string = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS_STR;
+				result.error_description = "nb_streams != 1 : " + std::to_string(format_context[type]->nb_streams);
+				return result;
+			} else if (format_context[type]->streams[0]->codecpar->codec_type !=
+			           (type == VIDEO ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO)) {
+				result.code = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS;
+				result.string = DEF_ERR_FFMPEG_RETURNED_NOT_SUCCESS_STR;
+				result.error_description =
+				    "stream type wrong : " + std::to_string(format_context[type]->streams[0]->codecpar->codec_type);
+				return result;
+			}
+			stream_index[type] = 0;
+		}
+	} else {
+		stream_index[VIDEO] = stream_index[AUDIO] = -1;
+		for (size_t i = 0; i < format_context[BOTH]->nb_streams; i++) {
+			if (format_context[BOTH]->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+				stream_index[VIDEO] = i;
+			}
+			if (format_context[BOTH]->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+				stream_index[AUDIO] = i;
+			}
+		}
+	}
+
+	if (stream_index[VIDEO] == -1) {
+		audio_only = true;
+	}
+	if (stream_index[AUDIO] == -1) {
+		result.code = -1;
+		result.string = "The file has no audio track";
+		result.error_description = "audio stream not found";
+		return result;
+	}
+
+	return result;
+}
 Result_with_string NetworkDecoderFFmpegIOData::reinit() {
 	deinit(false);
 	return init(network_stream[VIDEO], network_stream[AUDIO], parent_decoder);
@@ -251,6 +325,11 @@ Result_with_string NetworkDecoderFFmpegIOData::reinit_stream(int type, int64_t s
 	Result_with_string result;
 	int ffmpeg_result;
 	AVPacket *test_packet = NULL;
+
+	// a file on the SD card stays valid: only network streams need a new request
+	if (local_file) {
+		return result;
+	}
 
 	logger.info("debug", "avformat reinit #" + std::to_string(type) + "...");
 	deinit_(type, false);
@@ -287,8 +366,25 @@ end:
 	av_packet_free(&test_packet);
 	return result;
 }
+static double format_duration(AVFormatContext *ctx) {
+	if (!ctx) {
+		return 0;
+	}
+	if (ctx->duration != AV_NOPTS_VALUE && ctx->duration > 0) {
+		return (double)ctx->duration / AV_TIME_BASE;
+	}
+	double max_duration = 0;
+	for (size_t i = 0; i < ctx->nb_streams; i++) {
+		AVStream *stream = ctx->streams[i];
+		if (stream->duration != AV_NOPTS_VALUE && stream->duration > 0) {
+			max_duration = std::max(max_duration, stream->duration * av_q2d(stream->time_base));
+		}
+	}
+	return max_duration;
+}
+
 double NetworkDecoderFFmpegIOData::get_duration() {
-	return (double)format_context[video_audio_separate ? AUDIO : BOTH]->duration / AV_TIME_BASE;
+	return format_duration(format_context[video_audio_separate ? AUDIO : BOTH]);
 }
 
 /* ********************************************************* */
@@ -736,6 +832,7 @@ Result_with_string NetworkDecoder::init(bool request_hw_decoder) {
 
 	hw_decoder_enabled = request_hw_decoder;
 	interrupt = false;
+	need_reinit = false;
 
 	// init decoder
 	if (!is_audio_only()) {
@@ -778,7 +875,7 @@ NetworkDecoder::VideoFormatInfo NetworkDecoder::get_video_info() {
 		res.height = decoder_context[VIDEO]->height;
 		res.framerate = av_q2d(get_stream(VIDEO)->avg_frame_rate);
 		res.format_name = codec[VIDEO]->long_name;
-		res.duration = (double)io->format_context[is_av_separate() ? VIDEO : BOTH]->duration / AV_TIME_BASE;
+		res.duration = format_duration(io->format_context[is_av_separate() ? VIDEO : BOTH]);
 	}
 	return res;
 }
@@ -788,7 +885,7 @@ NetworkDecoder::AudioFormatInfo NetworkDecoder::get_audio_info() {
 	res.sample_rate = decoder_context[AUDIO]->sample_rate;
 	res.ch = decoder_context[AUDIO]->channels;
 	res.format_name = codec[AUDIO]->long_name;
-	res.duration = (double)io->format_context[is_av_separate() ? AUDIO : BOTH]->duration / AV_TIME_BASE;
+	res.duration = format_duration(io->format_context[is_av_separate() ? AUDIO : BOTH]);
 	return res;
 }
 std::vector<std::pair<double, std::vector<double>>> NetworkDecoder::get_buffering_progress_bars(int bar_len) {
@@ -840,7 +937,7 @@ Result_with_string NetworkDecoder::read_packet(int type) {
 	}
 	my_assert(tmp_packet->buf);
 
-	if (--io->packets_until_next_reinit <= 0) {
+	if (!io->local_file && --io->packets_until_next_reinit <= 0) {
 		for (int i = 0; i < 2; i++) {
 			avformat_reinit_request[i] = true;
 		}

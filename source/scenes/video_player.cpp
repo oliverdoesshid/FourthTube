@@ -14,6 +14,8 @@
 #include "util/misc_tasks.hpp"
 #include "util/util.hpp"
 #include "data_io/subscription_util.hpp"
+#include "util/download_manager.hpp"
+#include "util/stream_resolver.hpp"
 
 #define ICON_SIZE 55
 #define TAB_SELECTOR_HEIGHT 20
@@ -51,6 +53,8 @@ volatile bool vid_pausing = false;
 volatile bool vid_pausing_seek = false;
 volatile bool eof_reached = false;
 volatile bool audio_only_mode = false;
+volatile bool local_playback = false; // playing a file from sdmc:/3ds/FourthTube/downloads/
+std::string local_file_path;
 volatile bool video_skip_drawing = false; // for performance reason, enabled when opening keyboard
 volatile int video_p_value = 360;
 volatile double seek_at_init_request = -1;
@@ -152,6 +156,8 @@ TextView *playlist_author_view;
 
 // playback tab
 SuccinctVideoView *cur_playing_video_view;
+View *download_button_view = NULL;
+View *delete_download_button_view = NULL;
 CustomView *download_progress_view = NULL;
 SelectorView *video_quality_selector_view;
 SelectorView *video_loop_view;
@@ -176,6 +182,7 @@ void video_set_should_suspend_decoding(bool should_suspend) { should_suspend_dec
 static void send_seek_request_wo_lock(double pos);
 static void send_change_video_request(std::string url, bool update_player, bool update_view, bool force_load);
 static void send_change_video_request_wo_lock(std::string url, bool update_player, bool update_view, bool force_load);
+static void setup_local_playback(const std::string &url);
 
 static void load_video_page(void *);
 static void load_more_comments(void *);
@@ -337,15 +344,67 @@ debug_info_view =
 	return LOCALIZED(RELOAD); })
 	                 ->set_x_alignment(TextView::XAlign::CENTER)
 	                 ->set_get_background_color([](const View &) {
-	return is_async_task_running(load_video_page) ? DEF_DRAW_LIGHT_GRAY : DEF_DRAW_WEAK_GREEN;
+	return (is_async_task_running(load_video_page) && !local_playback) ? DEF_DRAW_LIGHT_GRAY : DEF_DRAW_WEAK_GREEN;
 	                 })
 	                 ->set_on_view_released([](View &view) {
-	if (!is_async_task_running(load_video_page)) {
+	if (local_playback) {
+		seek_at_init_request = vid_current_pos;
+		vid_change_video_request = true;
+		if (network_decoder.ready) network_decoder.interrupt = true;
+		video_retry_left = 0;
+	} else if (!is_async_task_running(load_video_page)) {
 		seek_at_init_request = vid_current_pos;
 		send_change_video_request_wo_lock(cur_playing_url, true, false, true);
 		video_retry_left = MAX_RETRY_CNT;
 	}
 	                 }),
+	             (new HorizontalListView(0, 0, CONTROL_BUTTON_HEIGHT))
+	                 ->set_views({download_button_view = (new TextView(0, 0, 205, CONTROL_BUTTON_HEIGHT))
+	                                  ->set_text((std::function<std::string()>)[]() {
+	if (local_playback) return std::string("SAVED FILE");
+	std::string id = cur_video_info.id;
+	if (cur_video_info.is_livestream) return std::string("DOWNLOAD N/A (LIVE)");
+	if (DownloadManager_is_running()) {
+		if (DownloadManager_get_job_id() == id) return "CANCEL " + DownloadManager_get_progress_text();
+		return std::string("DOWNLOAD (BUSY)");
+	}
+	if (DownloadManager_find_file(id) != "") return std::string("DOWNLOADED (TAP AGAIN)");
+	if (DownloadManager_get_last_error_for(id) != "") return std::string("DOWNLOAD FAILED (RETRY)");
+	if (id.empty()) return std::string("DOWNLOAD N/A");
+	return std::string("DOWNLOAD VIDEO");
+	                                  })
+	                                  ->set_x_alignment(TextView::XAlign::CENTER)
+	                                  ->set_get_background_color([](const View &) {
+	if (local_playback) return (u32)DEF_DRAW_LIGHT_GRAY;
+	if (cur_video_info.is_livestream) return (u32)DEF_DRAW_LIGHT_GRAY;
+	if (DownloadManager_is_running() && DownloadManager_get_job_id() == cur_video_info.id)
+		return (u32)DEF_DRAW_WEAK_YELLOW;
+	if (DownloadManager_find_file(cur_video_info.id) != "") return (u32)DEF_DRAW_WEAK_GREEN;
+	if (cur_video_info.id.empty()) return (u32)DEF_DRAW_LIGHT_GRAY;
+	return (u32)DEF_DRAW_WEAK_GREEN;
+	                                  })
+	                                  ->set_on_view_released([](View &) {
+	if (local_playback || cur_video_info.is_livestream) return;
+	if (DownloadManager_is_running()) {
+		if (DownloadManager_get_job_id() == cur_video_info.id) DownloadManager_cancel();
+	} else if (!cur_video_info.id.empty()) {
+		DownloadManager_start(cur_video_info.both_stream_url, cur_video_info.title, cur_video_info.id);
+	}
+	var_need_refresh = true;
+	                                  }),
+	                              delete_download_button_view = (new TextView(0, 0, 90, CONTROL_BUTTON_HEIGHT))
+	                                  ->set_text([]() { return "DELETE"; })
+	                                  ->set_x_alignment(TextView::XAlign::CENTER)
+	                                  ->set_get_background_color([](const View &) {
+	if (local_playback || DownloadManager_find_file(cur_video_info.id) == "")
+		return (u32)DEF_DRAW_LIGHT_GRAY;
+	return (u32)DEF_DRAW_WEAK_YELLOW;
+	                                  })
+	                                  ->set_on_view_released([](View &) {
+	if (local_playback) return;
+	DownloadManager_delete_file(cur_video_info.id);
+	var_need_refresh = true;
+	                                  })}),
 	             video_quality_selector_view,
 				 video_3d_selector_view = (new SelectorView(0, 0, 320, 35, true))
 											  ->set_texts({(std::function<std::string()>)[]() { return LOCALIZED(OFF); },
@@ -713,11 +772,125 @@ debug_info_view =
 	    vid_thread_suspend = true;
 	    vid_main_run = false;
     }
+    static std::string local_file_display_name(const std::string &path) {
+	    size_t slash = path.find_last_of('/');
+	    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+	    if (name.size() > 4 && name.substr(name.size() - 4) == ".mp4") {
+		    name.resize(name.size() - 4);
+	    }
+	    size_t bracket = name.rfind(" [");
+	    if (bracket != std::string::npos && name.size() && name.back() == ']') {
+		    name.resize(bracket);
+	    }
+	    return name;
+    }
+
+    // The player has five tabs when it shows a YouTube video and two when it shows a saved file.
+    // This must run before load_video_page() writes main_view->views[0..3].
+    static void restore_full_video_tabs() {
+	    main_view
+	        ->set_views({main_tab_view, suggestion_tab_view, comment_tab_view, captions_tab_view, playback_tab_view},
+	                    TAB_GENERAL)
+	        ->set_tab_texts<std::function<std::string()>>(
+	            {[]() { return LOCALIZED(GENERAL); }, []() { return LOCALIZED(SUGGESTIONS); },
+	             []() { return LOCALIZED(COMMENTS); }, []() { return LOCALIZED(CAPTIONS); },
+	             []() { return LOCALIZED(PLAYBACK); }});
+    }
+
+    // arg is "local:<path>"
+    static void setup_local_playback(const std::string &url) {
+	    std::string path = url.substr(6);
+	    std::string title = local_file_display_name(path);
+	    if (title.empty()) {
+		    title = "Saved video";
+	    }
+
+	    small_resource_lock.lock();
+	    local_playback = true;
+	    local_file_path = path;
+	    audio_only_mode = false;
+	    cur_playing_url = url;
+	    cur_displaying_url = url;
+
+	    YouTubeVideoDetail info;
+	    info.url = url;
+	    info.title = title;
+	    info.author.name = "Saved video";
+	    info.playability_status = "OK";
+	    info.is_livestream = false;
+	    playing_video_info = info;
+	    cur_video_info = info;
+
+	    vid_play_request = false;
+	    vid_change_video_request = true;
+	    vid_pausing = false;
+	    eof_reached = false;
+	    seek_at_init_request = -1; // do not use a seek position from the old video
+	    video_retry_left = 0;
+	    if (network_decoder.ready) {
+		    network_decoder.interrupt = true;
+	    }
+
+	    auto title_lines = truncate_str(title, 320 - SMALL_MARGIN * 2, 3, 0.5, 0.5);
+	    auto path_lines = truncate_str(path, 320 - SMALL_MARGIN * 2, 2, 0.4, 0.4);
+
+	    thumbnail_cancel_request(main_icon_view->handle);
+	    main_tab_view->recursive_delete_subviews();
+	    main_icon_view = new ImageView(0, 0, ICON_SIZE, ICON_SIZE);
+	    main_tab_view->set_views(
+	        {(new TextView(0, 0, 320, 15 * title_lines.size()))->set_text_lines(title_lines)->set_font_size(0.5, 15),
+	         (new EmptyView(0, 0, 320, SMALL_MARGIN)),
+	         (new TextView(0, 0, 320, DEFAULT_FONT_INTERVAL))
+	             ->set_text((std::function<std::string()>)[]() {
+	return std::string("Saved video - plays from the SD card"); }),
+	         (new TextView(0, 0, 320, DEFAULT_FONT_INTERVAL * 2))
+	             ->set_text_lines(path_lines)
+	             ->set_font_size(0.4, DEFAULT_FONT_INTERVAL),
+	         (new RuleView(0, 0, 320, SMALL_MARGIN * 2)),
+	         (new TextView(0, 0, 320, DEFAULT_FONT_INTERVAL * 2))
+	             ->set_text((std::function<std::string()>)[]() {
+	return std::string("B goes back. The PLAYBACK tab has speed, pitch and the equalizer."); })
+	             ->set_font_size(0.45, DEFAULT_FONT_INTERVAL)});
+
+	    main_view
+	        ->set_views({main_tab_view, playback_tab_view}, 0)
+	        ->set_tab_texts<std::function<std::string()>>({[]() { return std::string("VIDEO"); },
+	                                                        []() { return std::string("PLAYBACK"); }});
+
+	    video_quality_selector_view->button_texts = {(std::function<std::string()>)[]() {
+		return std::string("LOCAL"); }};
+	    video_quality_selector_view->button_num = 1;
+	    video_quality_selector_view->selected_button = 0;
+	    video_quality_selector_view->set_on_change([](const SelectorView &) {});
+
+	    thumbnail_cancel_request(cur_playing_video_view->thumbnail_handle);
+	    cur_playing_video_view->thumbnail_handle = -1;
+	    cur_playing_video_view
+	        ->set_title_lines(truncate_str(title, 320 - VIDEO_LIST_THUMBNAIL_WIDTH - SMALL_MARGIN * 3, 2, 0.5, 0.5))
+	        ->set_auxiliary_lines({std::string("Saved video")})
+	        ->set_thumbnail_url("")
+	        ->set_bottom_right_overlay("");
+	    small_resource_lock.unlock();
+	    var_need_refresh = true;
+    }
+
     void VideoPlayer_resume(std::string arg) {
-	    if (arg != "") {
+	    if (arg.rfind("local:", 0) == 0) {
 		    if (arg != cur_displaying_url) {
-			    send_change_video_request(arg, !vid_play_request || (vid_pausing && eof_reached), true, false);
-			    video_retry_left = MAX_RETRY_CNT;
+			    setup_local_playback(arg);
+		    }
+	    } else {
+		    bool was_local = local_playback;
+		    local_playback = false;
+		    if (was_local) {
+			    seek_at_init_request = -1;
+			    restore_full_video_tabs();
+		    }
+		    if (arg != "") {
+			    if (arg != cur_displaying_url) {
+				    send_change_video_request(arg, !vid_play_request || (vid_pausing && eof_reached), true, false);
+				    video_retry_left = MAX_RETRY_CNT;
+			    }
 		    }
 	    }
 	    main_view->reset_holding_status();
@@ -904,7 +1077,14 @@ debug_info_view =
     //   cur_displaying_url : only update the displayed data
     //   NULL : both
     static void load_video_page(void *arg) {
+	    if (local_playback) {
+		    return; // a YouTube page load must not overwrite a saved video
+	    }
 	    small_resource_lock.lock();
+	    if (local_playback) { // setup_local_playback() may have run before we got the lock
+		    small_resource_lock.unlock();
+		    return;
+	    }
 	    bool is_to_play = ((const std::string *)arg) == &cur_playing_url;
 	    bool is_to_display = ((const std::string *)arg) == &cur_displaying_url;
 	    std::string url;
@@ -926,6 +1106,9 @@ debug_info_view =
 		                                        ->set_text([]() { return LOCALIZED(LOADING); })
 		                                        ->set_x_alignment(TextView::XAlign::CENTER)
 		                                        ->set_y_alignment(TextView::YAlign::UP);
+		    if (main_view->views.size() < 4) {
+			    restore_full_video_tabs(); // a saved-file page has only two tabs
+		    }
 		    for (int i = 0; i < 4; i++) {
 			    main_view->views[i] = loading_view;
 		    }
@@ -939,6 +1122,10 @@ debug_info_view =
 		    add_cpu_limit(ADDITIONAL_CPU_LIMIT);
 		    tmp_video_info = youtube_load_video_page(url);
 		    remove_cpu_limit(ADDITIONAL_CPU_LIMIT);
+	    }
+
+	    if (local_playback) {
+		    return;
 	    }
 
 	    if (is_to_display) {
@@ -1326,15 +1513,9 @@ debug_info_view =
 	            {[]() { return LOCALIZED(GENERAL); }, []() { return LOCALIZED(SUGGESTIONS); },
 	             []() { return LOCALIZED(COMMENTS); }, []() { return LOCALIZED(CAPTIONS); },
 	             []() { return LOCALIZED(PLAYBACK); }, []() { return LOCALIZED(PLAYLIST); }});
-    } else {
-	    main_view
-	        ->set_views({main_tab_view, suggestion_tab_view, comment_tab_view, captions_tab_view, playback_tab_view},
-	                    TAB_GENERAL)
-	        ->set_tab_texts<std::function<std::string()>>(
-	            {[]() { return LOCALIZED(GENERAL); }, []() { return LOCALIZED(SUGGESTIONS); },
-	             []() { return LOCALIZED(COMMENTS); }, []() { return LOCALIZED(CAPTIONS); },
-	             []() { return LOCALIZED(PLAYBACK); }});
-    }
+    	    } else {
+		    restore_full_video_tabs();
+	    }
 
     thumbnail_cancel_request(main_icon_view->handle);
     main_tab_view->recursive_delete_subviews();
@@ -2084,7 +2265,10 @@ debug_info_view =
 
 			    // video page parsing sometimes randomly fails, so try several times
 			    network_waiting_status = "Reading Stream";
-			    if (audio_only_mode) {
+			    bool tried_fallback = false;
+			    if (local_playback) {
+				    result = network_decoder.init_local(local_file_path, local_file_path, var_is_new3ds);
+			    } else if (audio_only_mode) {
 				    result = network_decoder.init(
 				        playing_video_info.audio_stream_url, stream_downloader,
 				        playing_video_info.is_livestream ? playing_video_info.stream_fragment_len : -1,
@@ -2111,8 +2295,26 @@ debug_info_view =
 
 			    logger.info(DEF_SAPP0_DECODE_THREAD_STR,
 			                "network_decoder.init()..." + result.string + result.error_description, result.code);
+			    if (result.code != 0 && !local_playback && !playing_video_info.is_livestream &&
+			        !playing_video_info.id.empty() && !tried_fallback) {
+				    // YouTube blocks many direct stream URLs with HTTP 403. Use another API for a 360p MP4.
+				    tried_fallback = true;
+				    network_waiting_status = "Finding another stream";
+				    std::string resolver_error;
+				    auto fallback_url = StreamResolver_get_playback_url(playing_video_info.id, resolver_error);
+				    if (!fallback_url.empty()) {
+					    logger.info(DEF_SAPP0_DECODE_THREAD_STR, "trying a fallback stream");
+					    result = network_decoder.init(fallback_url, stream_downloader, -1, false, var_is_new3ds);
+					    if (result.code == 0) {
+						    video_p_value = 360;
+					    }
+				    } else {
+					    logger.error(DEF_SAPP0_DECODE_THREAD_STR, "no fallback stream : " + resolver_error);
+				    }
+				    network_waiting_status = "Reading Stream";
+			    }
 			    if (result.code != 0) {
-				    if (video_retry_left > 0) {
+				    if (!local_playback && video_retry_left > 0) {
 					    video_retry_left--;
 					    logger.caution("dec", "failed, retrying. retry cnt left:" + std::to_string(video_retry_left));
 					    send_change_video_request(cur_playing_url, true, false, true);

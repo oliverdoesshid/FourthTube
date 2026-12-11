@@ -1,0 +1,33 @@
+#pragma once
+#include <string>
+
+/*
+ * Saves a video stream (one MP4 file with picture and sound) to
+ * sdmc:/3ds/FourthTube/downloads/.
+ *
+ * One download runs at a time. The worker thread writes the data straight to
+ * the SD card, so a long video does not use the RAM.
+ */
+
+bool DownloadManager_init(void);
+void DownloadManager_exit(void);
+
+// Starts a download. Returns false when another download is running or the
+// URL is empty.
+bool DownloadManager_start(const std::string &url, const std::string &title, const std::string &video_id);
+
+void DownloadManager_cancel(void);
+bool DownloadManager_is_running(void);
+
+std::string DownloadManager_get_job_id(void);
+std::string DownloadManager_get_progress_text(void);
+std::string DownloadManager_get_last_error(void);
+std::string DownloadManager_get_last_error_for(const std::string &video_id);
+
+// The path of the saved file for this video id, or "" when there is no file.
+// The answer is cached until the next download or delete.
+std::string DownloadManager_find_file(const std::string &video_id);
+bool DownloadManager_delete_file(const std::string &video_id);
+void DownloadManager_invalidate_cache(void);
+
+std::string DownloadManager_download_dir(void);

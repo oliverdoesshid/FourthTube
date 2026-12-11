@@ -40,9 +40,8 @@ struct NetworkStream {
 
 	// if `whole_download` is true, it will not use Range request but download the whole content at once (used for
 	// livestreams)
-	NetworkStream(std::string url, int64_t len, bool whole_download, NetworkSessionList *session_list)
-	    : url(url), len(len < 0 ? 0 : len), block_num(get_block_num(this->len)), whole_download(whole_download),
-	      session_list(session_list) {}
+	// If len is negative and this is not a whole download, the length is read with an HTTP HEAD request.
+	NetworkStream(std::string url, int64_t len, bool whole_download, NetworkSessionList *session_list);
 
 	double get_download_percentage();
 	std::vector<double> get_buffering_progress_bar(int res_len);

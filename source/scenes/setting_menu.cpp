@@ -651,6 +651,16 @@ void Sem_init(void) {
 			// Tab #3 : Data
 			(new ScrollView(0, 0, 320, 0))
 				->set_views({
+					// Saved videos
+					(new TextView(0, 0, 320, DEFAULT_FONT_INTERVAL + SMALL_MARGIN * 2))
+						->set_text((std::function<std::string ()>) [] () { return std::string("Downloads (SD card)"); })
+						->set_x_alignment(TextView::XAlign::CENTER)
+						->set_text_offset(0, -2)
+						->set_get_background_color([] (const View &) { return (u32) DEF_DRAW_WEAK_GREEN; })
+						->set_on_view_released([] (View &) {
+							global_intent = Intent{SceneType::DOWNLOADS, ""};
+						}),
+					(new EmptyView(0, 0, 320, 10)),
 					// History recording
 					(new SelectorView(0, 0, 320, 35, true))
 						->set_texts({

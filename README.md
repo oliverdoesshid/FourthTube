@@ -2,6 +2,10 @@
 
 A work-in-progress homebrew YouTube client for the 3DS  
 
+This is a fork of [erievs/FourthTube](https://github.com/erievs/FourthTube). The fork is at
+[oliverdoesshid/FourthTube](https://github.com/oliverdoesshid/FourthTube).  
+  
+
 [GBAtemp Thread](https://gbatemp.net/threads/fourthtube-for-now-a-fork-of-thirdtube-that-works.660775/)
 
 [Discord Server](https://discord.gg/UPK3wDTTE2)
@@ -40,10 +44,10 @@ It does not run any JavaScript code or render HTML/CSS, so it's significantly fa
 
 The name is derived from the fact that it is the fourth YouTube client on 3DS, following the official YouTube app (discontinued), then the New 3DS browser, and ThirdTube.  
 
-## QR code
-You can use the QR code below to download & install the .cia directly from your system. 
-
-<img src="https://github.com/erievs/FourthTube/blob/main/images/qr-code.png" width="200" height="200">
+## Download
+This fork has no prebuilt files yet. Build it with the instructions below.  
+Do not use the upstream QR code: it installs the upstream app, without the download features.  
+The download features are new. Please report problems on this fork's Issues page.
 
 ## Screenshots
 <img src="https://github.com/windows-server-2003/ThirdTube/blob/main/images/0.jpg" width="400" height="480"> ![](https://github.com/windows-server-2003/ThirdTube/blob/main/images/1.bmp)  
@@ -62,6 +66,18 @@ You can use the QR code below to download & install the .cia directly from your 
    It's more like "Ads are not implemented" rather than "We have ad-blocking functionality".  
    Of course, we will never "implement" it :)  
 
+## Download features (this fork)
+
+ - Download a video as a 360p MP4 file to the SD card.
+ - Open the Downloads screen from Settings > Data > Downloads (SD card).
+ - Play a downloaded video without a network connection.
+ - Delete a downloaded video from the SD card.
+ - Use Piped or Invidious when YouTube blocks the direct stream with HTTP 403.
+
+The files are saved in `sdmc:/3ds/FourthTube/downloads/`.  
+A download needs a network connection. Saved files play offline.  
+Downloads are 360p because the app saves the combined picture and sound stream.
+
 ## Controls
 
  - B button : go back to the previous screen  
@@ -71,6 +87,10 @@ You can use the QR code below to download & install the .cia directly from your 
  - In video player
     - Arrow left/right : 10 s seek
     - ZL/ZR : 5 s seek
+    - PLAYBACK tab > DOWNLOAD VIDEO : download the video. Tap again to cancel.
+ - In Downloads
+    - Tap a file : play it
+    - DELETE : remove the file from the SD card
 
 Below are for debug purposes
 

@@ -82,6 +82,8 @@ class NetworkMultipleDecoder {
 	                        int fragment_len, bool adjust_timestamp, bool request_hw_decoder);
 	Result_with_string init(std::string both_url, NetworkStreamDownloader &downloader, int fragment_len,
 	                        bool adjust_timestamp, bool request_hw_decoder);
+	// video_path and audio_path are sdmc: paths. Pass the same path for a file that holds video and audio.
+	Result_with_string init_local(const std::string &video_path, const std::string &audio_path, bool request_hw_decoder);
 
 	void livestream_initer_thread_func();
 	void request_thread_exit() { initer_exit_request = true; }
