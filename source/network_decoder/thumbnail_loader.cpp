@@ -290,7 +290,7 @@ void thumbnail_downloader_thread_func(void *arg) {
 		resource_lock.unlock();
 
 		if (!download_list.size()) {
-			usleep(50000);
+			usleep(10000);
 			continue;
 		}
 

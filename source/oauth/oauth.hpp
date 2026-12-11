@@ -19,6 +19,7 @@ extern int expires_in;
 extern int interval;
 extern std::string access_token;
 extern std::string refresh_token;
+extern long long token_expires_at; // unix time when access_token stops working; 0 = unknown
 
 extern std::string user_account_name;
 extern std::string user_channel_id;

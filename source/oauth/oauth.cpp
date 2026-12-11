@@ -26,6 +26,18 @@ int expires_in = 0;
 int interval = 5;
 std::string access_token = "";
 std::string refresh_token = "";
+long long token_expires_at = 0;
+
+// Remember when the current access token stops working, so refresh_access_token()
+// can skip the network while the token is still good.
+static void note_token_expiry(const RJson &response_json) {
+	if (response_json.has_key("expires_in")) {
+		int seconds = response_json["expires_in"].int_value();
+		if (seconds > 0) {
+			token_expires_at = (long long)time(nullptr) + seconds;
+		}
+	}
+}
 
 std::string user_account_name = "";
 std::string user_channel_id = "";
@@ -204,6 +216,7 @@ void check_device_flow() {
 
 	access_token = response_json["access_token"].string_value();
 	refresh_token = response_json["refresh_token"].string_value();
+	note_token_expiry(response_json);
 
 	device_code = "";
 	user_code = "";
@@ -215,6 +228,14 @@ void check_device_flow() {
 }
 
 void refresh_access_token() {
+	// The token is still good: skip the refresh POST (and the library fetch below).
+	// Home loading called this on every page load before, which cost two extra
+	// sequential requests each time.
+	if (!access_token.empty() && token_expires_at > (long long)time(nullptr) + 60) {
+		oauth_state = OAuthState::AUTHENTICATED;
+		return;
+	}
+
 	if (refresh_token.empty()) {
 		oauth_error_message = "No refresh token";
 		oauth_state = OAuthState::ERROR;
@@ -264,10 +285,30 @@ void refresh_access_token() {
 	if (response_json.has_key("refresh_token")) {
 		refresh_token = response_json["refresh_token"].string_value();
 	}
+	note_token_expiry(response_json);
 
 	oauth_state = OAuthState::AUTHENTICATED;
 	save_tokens();
-	fetch_library_data();
+	// No fetch_library_data() here: it costs two more POSTs just to refresh the
+	// account header. The saved values from login are still fine.
+}
+
+static NetworkResult browse_post(const std::string &post_data) {
+	return get_session().perform(HttpRequest::POST(
+	    "https://www.youtube.com/youtubei/v1/browse",
+	    {{"Content-Type", "application/json"}, {"Authorization", "Bearer " + access_token}}, post_data));
+}
+
+// The cached token was refused (401): forget its expiry, refresh for real,
+// and retry the request once with the new token.
+static NetworkResult browse_post_with_retry(const std::string &post_data) {
+	auto response = browse_post(post_data);
+	if (!response.fail && response.status_code == 401 && token_expires_at > (long long)time(nullptr) + 60) {
+		token_expires_at = 0;
+		refresh_access_token();
+		response = browse_post(post_data);
+	}
+	return response;
 }
 
 RJson fetch_browse_data(const std::string &browse_id) {
@@ -277,9 +318,7 @@ RJson fetch_browse_data(const std::string &browse_id) {
 
 	std::string post_data = create_browse_request(browse_id);
 
-	auto response = get_session().perform(HttpRequest::POST(
-	    "https://www.youtube.com/youtubei/v1/browse",
-	    {{"Content-Type", "application/json"}, {"Authorization", "Bearer " + access_token}}, post_data));
+	auto response = browse_post_with_retry(post_data);
 
 	if (response.fail || response.status_code != 200) {
 		logger.error("OAuth", "Failed to fetch browse data for " + browse_id);
@@ -306,9 +345,7 @@ RJson fetch_browse_data_with_continuation(const std::string &browse_id, const st
 
 	std::string post_data = create_browse_request_with_continuation(browse_id, continuation_token);
 
-	auto response = get_session().perform(HttpRequest::POST(
-	    "https://www.youtube.com/youtubei/v1/browse",
-	    {{"Content-Type", "application/json"}, {"Authorization", "Bearer " + access_token}}, post_data));
+	auto response = browse_post_with_retry(post_data);
 
 	if (response.fail || response.status_code != 200) {
 		logger.error("OAuth", "Failed to fetch browse data with continuation for " + browse_id);
@@ -342,6 +379,7 @@ void revoke_tokens() {
 
 	access_token = "";
 	refresh_token = "";
+	token_expires_at = 0;
 	device_code = "";
 	user_code = "";
 	verification_url = "";
@@ -385,7 +423,8 @@ void save_tokens() {
 	std::string data = "<access_token>" + access_token + "</access_token>\n" + "<refresh_token>" + refresh_token +
 	                   "</refresh_token>\n" + "<user_name>" + user_account_name + "</user_name>\n" + "<photo_url>" +
 	                   user_photo_url + "</photo_url>\n" + "<handle>" + user_handle + "</handle>\n" +
-	                   "<subscriber_count>" + user_subscriber_count + "</subscriber_count>\n";
+	                   "<subscriber_count>" + user_subscriber_count + "</subscriber_count>\n" +
+	                   "<expires_at>" + std::to_string(token_expires_at) + "</expires_at>\n";
 
 	std::vector<u8> encrypted_data(data.begin(), data.end());
 	encrypt_decrypt_data(encrypted_data);
@@ -453,6 +492,13 @@ void load_tokens() {
 	if (subscriber_start != std::string::npos && subscriber_end != std::string::npos) {
 		subscriber_start += 18;
 		user_subscriber_count = data_str.substr(subscriber_start, subscriber_end - subscriber_start);
+	}
+
+	size_t expires_start = data_str.find("<expires_at>");
+	size_t expires_end = data_str.find("</expires_at>");
+	if (expires_start != std::string::npos && expires_end != std::string::npos) {
+		expires_start += 12;
+		token_expires_at = strtoll(data_str.substr(expires_start, expires_end - expires_start).c_str(), NULL, 10);
 	}
 }
 

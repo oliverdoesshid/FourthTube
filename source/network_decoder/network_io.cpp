@@ -8,6 +8,7 @@
 
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 
@@ -82,10 +83,13 @@ static size_t curl_receive_headers_callback_func(char *in_ptr, size_t, size_t le
 	return len;
 }
 static int curl_set_socket_options(void *, curl_socket_t sockfd, curlsocktype purpose) {
-	static const int SOCKET_BUFFER_MAX_SIZE = 0x8000;
+	static const int SOCKET_BUFFER_MAX_SIZE = 0x20000;
+	static const int TCP_NODELAY_ON = 1;
 
-	// expand socket buffer size
+	// A bigger receive window keeps fast servers from stalling on this console's slow Wi-Fi.
 	setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &SOCKET_BUFFER_MAX_SIZE, sizeof(int));
+	setsockopt(sockfd, SOL_SOCKET, SO_SNDBUF, &SOCKET_BUFFER_MAX_SIZE, sizeof(int));
+	setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &TCP_NODELAY_ON, sizeof(int));
 
 	return CURL_SOCKOPT_OK;
 }
@@ -140,7 +144,11 @@ void NetworkSessionList::curl_add_request(const HttpRequest &request, NetworkRes
 	char *curl_errbuf = (char *)malloc(CURL_ERROR_SIZE);
 	memset(curl_errbuf, 0, CURL_ERROR_SIZE);
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curl_errbuf);
-	// curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout);
+	// Fail a stuck request instead of blocking its thread forever. No total timeout:
+	// some downloads here (livestreams) are legitimately long.
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 256L);
+	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
 
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &res->data);
 	curl_easy_setopt(curl, CURLOPT_HEADERDATA, &res->response_headers);

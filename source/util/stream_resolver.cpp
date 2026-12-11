@@ -26,11 +26,21 @@ size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdata) {
 
 bool http_get_json(const std::string &url, std::string &body, std::string &error) {
 	body.clear();
-	CURL *curl = curl_easy_init();
+	// Keep one handle alive for the app's life: every attempt to a fresh handle
+	// paid a new TCP + TLS handshake. The lock is needed because both the video
+	// player and the download worker can resolve streams at the same time.
+	static Mutex handle_lock;
+	static CURL *curl = NULL;
+	handle_lock.lock();
+	if (!curl) {
+		curl = curl_easy_init();
+	}
 	if (!curl) {
 		error = "curl_easy_init() failed";
+		handle_lock.unlock();
 		return false;
 	}
+	curl_easy_reset(curl);
 
 	char error_buffer[CURL_ERROR_SIZE];
 	memset(error_buffer, 0, sizeof(error_buffer));
@@ -41,8 +51,8 @@ bool http_get_json(const std::string &url, std::string &body, std::string &error
 	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
 	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
 	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buffer);
@@ -51,7 +61,7 @@ bool http_get_json(const std::string &url, std::string &body, std::string &error
 	CURLcode result = curl_easy_perform(curl);
 	long status_code = 0;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status_code);
-	curl_easy_cleanup(curl);
+	handle_lock.unlock();
 
 	if (result != CURLE_OK) {
 		error = error_buffer[0] ? error_buffer : curl_easy_strerror(result);
@@ -112,7 +122,7 @@ bool parse_streams(const std::string &json, const char *key, std::string &url) {
 
 bool get_invidious_url(const std::string &video_id, std::string &url, std::string &error) {
 	// This public instance sometimes answers with an empty format list. Try a few times.
-	for (int attempt = 0; attempt < 3; attempt++) {
+	for (int attempt = 0; attempt < 2; attempt++) {
 		std::string body;
 		std::string http_error;
 		if (http_get_json(std::string(INVIDIOUS_API) + video_id, body, http_error) &&
@@ -122,7 +132,7 @@ bool get_invidious_url(const std::string &video_id, std::string &url, std::strin
 		if (error.empty()) {
 			error = "Invidious: " + (http_error.empty() ? std::string("no MP4 stream") : http_error);
 		}
-		usleep(700000);
+		usleep(150000);
 	}
 	return false;
 }

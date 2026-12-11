@@ -280,9 +280,9 @@ void Home_init(void) {
 	queue_async_task(load_subscription_feed, NULL);
 
 	if (OAuth::is_authenticated()) {
-		resource_lock.lock();
-		update_oauth_subscribed_channels(get_oauth_subscribed_channels());
-		resource_lock.unlock();
+		// Loading the account channels needs the network. Do it on the worker
+		// thread so the first screen shows right away.
+		queue_async_task(load_oauth_subscribed_channels, NULL);
 		queue_async_task(load_oauth_subscription_feed, NULL);
 	}
 
@@ -405,7 +405,11 @@ void Home_rebuild_channels_tab(void) {
 				            {[]() { return LOCALIZED(ACCOUNT); }, []() { return LOCALIZED(LOCAL_CHANNELS); }})
 				        ->set_lr_tab_switch_enabled(false);
 			}
-			update_oauth_subscribed_channels(get_oauth_subscribed_channels());
+			// Load on the worker thread like everywhere else. Doing the network
+			// call here could run at the same time as the worker's load.
+			if (!is_async_task_running(load_oauth_subscribed_channels)) {
+				queue_async_task(load_oauth_subscribed_channels, NULL);
+			}
 		} else {
 			channels_tab_view = local_channels_tab_view;
 		}
@@ -1184,8 +1188,11 @@ static void load_oauth_subscribed_channels(void *) {
 		return;
 	}
 
-	resource_lock.lock();
+	// Fetch without the lock: the draw/update code takes the same lock, so
+	// holding it across a network call froze the screen for seconds.
 	auto new_oauth_channels = get_oauth_subscribed_channels();
+
+	resource_lock.lock();
 	update_oauth_subscribed_channels(new_oauth_channels);
 
 	if (oauth_channels_tab_view) {

@@ -170,12 +170,12 @@ std::vector<SubscriptionChannel> get_oauth_subscribed_channels() {
 	int wifi_tries = 0;
 	while (wifi_state != 2) {
 		wifi_tries++;
-		if (wifi_tries > 20) {
+		if (wifi_tries > 80) {
 			logger.error("oauth-subsc", "no internet connection");
 			return result;
 		}
 		logger.info("oauth-subsc", "waiting for internet connection...");
-		usleep(1000000);
+		usleep(250000);
 		wifi_state = *(u8 *)0x1FF81067;
 		if (wifi_state == 2) {
 			usleep(500000);

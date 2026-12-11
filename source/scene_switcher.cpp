@@ -124,15 +124,15 @@ void Menu_init(void) {
 	int tries = 0;
 	while (var_wifi_state != 2) {
 		tries++;
-		if (tries > 20) {
+		if (tries > 80) {
 			break;
 		}
 		// Enable Wi-Fi in case the user disabled it for whatever reason.
-		if (tries < 2) {
+		if (tries < 8) {
 			Util_cset_set_wifi_state(true);
 		}
-		// Sleep for one second. This will keep running until the console finally connects, or if we exceed 20 tries.
-		usleep(1000000);
+		// Sleep briefly. This will keep running until the console finally connects, or if we exceed 80 tries.
+		usleep(250000);
 		// Fetch the updated Wi-Fi state
 		var_wifi_state = *(u8 *)0x1FF81067;
 		if (var_wifi_state == 2) {

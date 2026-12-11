@@ -122,8 +122,8 @@ static int64_t fetch_stream_length(const std::string &url) {
 			curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
 			curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
 			curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-			curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
-			curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+			curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
+			curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
 			curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 			CURLcode result = curl_easy_perform(curl);
 			long status_code = 0;
@@ -151,8 +151,8 @@ static int64_t fetch_stream_length(const std::string &url) {
 		curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
 		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
 		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
-		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+		curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
 		curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 		curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, content_length_header_callback);
 		curl_easy_setopt(curl, CURLOPT_HEADERDATA, &info);
@@ -329,7 +329,7 @@ void NetworkStreamDownloader::downloader_thread() {
 
 		if (cur_stream_index == (size_t)-1) {
 			streams_lock.unlock();
-			usleep(20000);
+			usleep(5000);
 			continue;
 		}
 		NetworkStream *cur_stream = streams[cur_stream_index];
@@ -403,9 +403,16 @@ void NetworkStreamDownloader::downloader_thread() {
 			// Util_log_save("net/dl", "dl next : " + std::to_string(cur_stream_index) + " " +
 			// std::to_string(block_reading));
 
+			// Fetch a few blocks in one request. One request per 256 KiB block made
+			// video start pay a full round trip for every block ffmpeg probed.
+			u64 batch_end_block = block_reading + 4;
+			if (cur_stream->ready && batch_end_block > cur_stream->block_num) {
+				batch_end_block = cur_stream->block_num;
+			}
+
 			u64 start = block_reading * BLOCK_SIZE;
-			u64 end = cur_stream->ready ? std::min((block_reading + 1) * BLOCK_SIZE, cur_stream->len)
-			                            : (block_reading + 1) * BLOCK_SIZE;
+			u64 end = cur_stream->ready ? std::min(batch_end_block * BLOCK_SIZE, cur_stream->len)
+			                            : batch_end_block * BLOCK_SIZE;
 			u64 expected_len = end - start;
 
 			auto &session_list = cur_stream->session_list ? *cur_stream->session_list : thread_network_session_list;
@@ -443,7 +450,24 @@ void NetworkStreamDownloader::downloader_thread() {
 						cur_stream->error = true;
 					}
 				}
-				if (cur_stream->ready && result.data.size() != expected_len) {
+				// The length may have just been learned from the Content-Range header.
+				if (cur_stream->len > 0) {
+					expected_len = std::min(end, cur_stream->len) - start;
+				}
+				if (result.data.size() != expected_len) {
+					// A server may send fewer bytes than the range asked for (range cap).
+					// Keep the complete blocks we did get; the loop fetches the rest.
+					u64 complete_blocks = result.data.size() / BLOCK_SIZE;
+					if (complete_blocks > 0 && result.data.size() < expected_len) {
+						for (u64 i = 0; i < complete_blocks; i++) {
+							std::vector<u8> chunk(result.data.begin() + i * BLOCK_SIZE,
+							                      result.data.begin() + (i + 1) * BLOCK_SIZE);
+							cur_stream->set_data(block_reading + i, std::move(chunk));
+						}
+						cur_stream->retry_cnt_left = NetworkStream::RETRY_CNT_MAX;
+						cur_stream->ready = true;
+						continue;
+					}
 					logger.error(LOG_THREAD_STR, "size discrepancy : " + std::to_string(expected_len) + " -> " +
 					                                 std::to_string(result.data.size()));
 					if (cur_stream->retry_cnt_left) {
@@ -454,7 +478,11 @@ void NetworkStreamDownloader::downloader_thread() {
 					continue;
 				}
 				cur_stream->retry_cnt_left = NetworkStream::RETRY_CNT_MAX;
-				cur_stream->set_data(block_reading, std::move(result.data)); // data isn't accessed further down so we can move it
+				for (u64 offset = 0; offset < result.data.size(); offset += BLOCK_SIZE) {
+					u64 chunk_len = std::min<u64>(BLOCK_SIZE, result.data.size() - offset);
+					std::vector<u8> chunk(result.data.begin() + offset, result.data.begin() + offset + chunk_len);
+					cur_stream->set_data(block_reading + offset / BLOCK_SIZE, std::move(chunk));
+				}
 				cur_stream->ready = true;
 			} else if (!result.fail) {
 				logger.error("net/dl", "stream returned: " + std::to_string(result.status_code));

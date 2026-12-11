@@ -60,7 +60,7 @@ void async_task_thread_func(void *arg) {
 			task_queue.pop_front();
 			resource_lock.unlock();
 		} else {
-			usleep(50000);
+			usleep(5000);
 		}
 	}
 

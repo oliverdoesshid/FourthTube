@@ -51,7 +51,7 @@ static int read_network_stream(void *opaque, u8 *buf, int buf_size_) { // size o
 			cpu_limited = true;
 			add_cpu_limit(ADDITIONAL_CPU_LIMIT);
 		}
-		usleep(20000);
+		usleep(5000);
 		if (stream->error || stream->quit_request) {
 			// show the error message only once per stream
 			if (!stream->read_dead_tried) {
@@ -94,7 +94,7 @@ static int64_t seek_network_stream(void *opaque, s64 offset, int whence) { // si
 
 	while (!stream->ready) {
 		stream->network_waiting_status = "Reading stream (init, seek)";
-		usleep(20000);
+		usleep(5000);
 		if (stream->error || stream->quit_request) {
 			stream->network_waiting_status = NULL;
 			return -1;
@@ -166,13 +166,26 @@ Result_with_string NetworkDecoderFFmpegIOData::init_(int type, NetworkDecoder *p
 		return result;
 	}
 	format_context[type]->pb = io_context[type];
-	ffmpeg_result = avformat_open_input(&format_context[type], "yay", NULL, NULL);
+	// Cap how much ffmpeg reads to work out the stream layout. The default (5 MB) makes
+	// video start slow because every probed byte must first come down from the network.
+	AVDictionary *open_options = NULL;
+	av_dict_set(&open_options, "probesize", "2097152", 0);
+	av_dict_set(&open_options, "analyzeduration", "3000000", 0);
+	ffmpeg_result = avformat_open_input(&format_context[type], "yay", NULL, &open_options);
+	av_dict_free(&open_options);
 	if (ffmpeg_result != 0) {
 		result.error_description = "avformat_open_input() failed " + std::to_string(ffmpeg_result);
 		goto fail;
 	}
 	ffmpeg_result = avformat_find_stream_info(format_context[type], NULL);
-	if (!format_context[type]) {
+	if (ffmpeg_result != 0) {
+		// The small probe was not enough for this container. Retry once with
+		// ffmpeg's default limits before giving up.
+		format_context[type]->probesize = 5242880;
+		format_context[type]->max_analyze_duration = 5000000;
+		ffmpeg_result = avformat_find_stream_info(format_context[type], NULL);
+	}
+	if (ffmpeg_result != 0) {
 		result.error_description = "avformat_find_stream_info() failed " + std::to_string(ffmpeg_result);
 		goto fail;
 	}

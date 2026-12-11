@@ -31,7 +31,7 @@ void misc_tasks_thread_func(void *arg) {
 			request[TASK_SAVE_SUBSCRIPTION] = false;
 			save_subscription();
 		} else {
-			usleep(50000);
+			usleep(10000);
 		}
 	}
 
