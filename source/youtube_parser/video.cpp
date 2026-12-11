@@ -106,6 +106,7 @@ static bool extract_player_data(Document &json_root, RJson player_response, YouT
 		for (auto i : video_formats) {
 			if (i["itag"].int_value() == 18) {
 				res.both_stream_url = i["url"].string_value();
+				res.both_stream_length = (u64)strtoull(i["contentLength"].string_value().c_str(), NULL, 10);
 				break;
 			}
 		}

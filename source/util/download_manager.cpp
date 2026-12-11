@@ -1,6 +1,7 @@
 #include "headers.hpp"
 #include <curl/curl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 namespace {
 constexpr const char *USER_AGENT = "Mozilla/5.0 (Linux; Android 11; Pixel 3a) AppleWebKit/537.36 (KHTML, "
                                    "like Gecko) Chrome/83.0.4103.101 Mobile Safari/537.36";
+constexpr const char *NO_SPACE_ERROR = "Not enough space on the SD card";
 
 struct DownloadJob {
 	std::string url;
@@ -57,6 +59,22 @@ u64 file_size(const std::string &path) {
 		return 0;
 	}
 	return (u64)st.st_size;
+}
+
+// Free bytes on the SD card, or (u64)-1 when neither source answers. The FS
+// service answers with the real numbers on the console. statvfs is only a
+// fallback: on this platform it may have no data behind it.
+u64 get_free_space(void) {
+	FS_ArchiveResource resource;
+	if (R_SUCCEEDED(FSUSER_GetSdmcArchiveResource(&resource)) && resource.clusterSize > 0) {
+		return (u64)resource.freeClusters * (u64)resource.clusterSize;
+	}
+	struct statvfs st;
+	if (statvfs("sdmc:/", &st) == 0 && st.f_frsize > 0) {
+		return (u64)st.f_bavail * (u64)st.f_frsize;
+	}
+	logger.error("download", "could not read the free space of the SD card");
+	return (u64)-1;
 }
 
 // One part file at a time. A part is only useful for the video that asked for
@@ -137,22 +155,7 @@ struct AttemptContext {
 	long status = 0;
 	bool open_failed = false;
 	bool write_error = false;
-	bool range_seen = false;
-	u64 range_start = 0;
 };
-
-bool header_name_is(const std::string &line, const char *name) {
-	size_t len = strlen(name);
-	if (line.size() < len) {
-		return false;
-	}
-	for (size_t i = 0; i < len; i++) {
-		if (tolower((unsigned char)line[i]) != tolower((unsigned char)name[i])) {
-			return false;
-		}
-	}
-	return line.size() == len || line[len] == ':';
-}
 
 size_t header_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
 	AttemptContext *ctx = (AttemptContext *)userdata;
@@ -165,24 +168,6 @@ size_t header_callback(char *buffer, size_t size, size_t nitems, void *userdata)
 			long code = strtol(space + 1, NULL, 10);
 			if (code > 0) {
 				ctx->status = code;
-			}
-		}
-	} else if (header_name_is(line, "Content-Range")) {
-		const char *p = strchr(line.c_str(), ':');
-		if (p) {
-			p++;
-			while (*p == ' ') {
-				p++;
-			}
-			if (strncmp(p, "bytes", 5) == 0) {
-				p += 5;
-				while (*p == ' ') {
-					p++;
-				}
-				if (*p != '*') {
-					ctx->range_seen = true;
-					ctx->range_start = (u64)strtoull(p, NULL, 10);
-				}
 			}
 		}
 	}
@@ -218,7 +203,7 @@ int progress_callback(void *userdata, curl_off_t dltotal, curl_off_t dlnow, curl
 	AttemptContext *ctx = (AttemptContext *)userdata;
 	u64 base = ctx->resume_from;
 	if (dlnow >= 0) {
-		done_bytes = dltotal > 0 ? std::min<u64>(base + (u64)dlnow, base + (u64)dltotal) : base + (u64)dlnow;
+		done_bytes = base + (u64)dlnow;
 	}
 	if (dltotal > 0) {
 		total_bytes = base + (u64)dltotal;
@@ -247,18 +232,11 @@ struct DownloadAttempt {
 	bool canceled = false;
 	bool restart_needed = false;
 	long status_code = 0;
-	u64 resume_from = 0;
 	std::string error;
 };
 
 DownloadAttempt download_once(const std::string &url, const std::string &tmp_path, u64 resume_from) {
 	DownloadAttempt attempt;
-
-	// The part file is the only truth about how much data we already have.
-	if (resume_from > 0 && file_size(tmp_path) != resume_from) {
-		resume_from = 0;
-	}
-	attempt.resume_from = resume_from;
 
 	done_bytes = resume_from;
 	total_bytes = 0;
@@ -345,18 +323,9 @@ DownloadAttempt download_once(const std::string &url, const std::string &tmp_pat
 		attempt.error = "Could not write the file on the SD card";
 		return attempt;
 	}
-	if (resume_from > 0) {
-		if (ctx.range_seen && ctx.range_start != resume_from) {
-			attempt.restart_needed = true;
-			return attempt;
-		}
-		if (ctx.body_bytes == 0) {
-			attempt.error = "The server sent no data to continue the download";
-			return attempt;
-		}
-	}
 	if (ctx.body_bytes == 0) {
-		attempt.error = "The downloaded file is empty";
+		attempt.error = resume_from > 0 ? "The server sent no data to continue the download"
+		                               : "The downloaded file is empty";
 		return attempt;
 	}
 
@@ -364,8 +333,10 @@ DownloadAttempt download_once(const std::string &url, const std::string &tmp_pat
 	return attempt;
 }
 
-DownloadAttempt download_from_url(const std::string &url, const std::string &tmp_path, u64 resume_from) {
-	DownloadAttempt attempt = download_once(url, tmp_path, resume_from);
+DownloadAttempt download_from_url(const std::string &url, const std::string &tmp_path) {
+	// Continue the part file if one is there. It is the only truth about
+	// how much data we already have.
+	DownloadAttempt attempt = download_once(url, tmp_path, file_size(tmp_path));
 	if (attempt.restart_needed) {
 		remove(tmp_path.c_str());
 		attempt = download_once(url, tmp_path, 0);
@@ -397,23 +368,25 @@ void run_download(const DownloadJob &job) {
 
 	remove_other_parts(part_name_for(id));
 
-	u64 resume_from = file_size(tmp_path);
-	DownloadAttempt attempt;
-	if (!job.url.empty()) {
-		attempt = download_from_url(job.url, tmp_path, resume_from);
-		if (attempt.success) {
-			goto finalize;
+	auto stop_for_cancel = [&]() {
+		if (!thread_exit) {
+			remove(tmp_path.c_str());
 		}
+		set_error("", "");
+	};
+
+	DownloadAttempt attempt;
+	bool have_attempt = false;
+	if (!job.url.empty()) {
+		attempt = download_from_url(job.url, tmp_path);
+		have_attempt = true;
 		if (attempt.canceled) {
-			if (!thread_exit) {
-				remove(tmp_path.c_str());
-			}
-			set_error("", "");
+			stop_for_cancel();
 			return;
 		}
 	}
 
-	{
+	if (!have_attempt || !attempt.success) {
 		// The direct YouTube URLs often answer with HTTP 403. Ask another API for a URL.
 		std::string resolver_error;
 		std::string fallback_url = StreamResolver_get_download_url(job.id, resolver_error);
@@ -432,13 +405,9 @@ void run_download(const DownloadJob &job) {
 			return;
 		}
 
-		resume_from = file_size(tmp_path);
-		attempt = download_from_url(fallback_url, tmp_path, resume_from);
+		attempt = download_from_url(fallback_url, tmp_path);
 		if (attempt.canceled) {
-			if (!thread_exit) {
-				remove(tmp_path.c_str());
-			}
-			set_error("", "");
+			stop_for_cancel();
 			return;
 		}
 		if (!attempt.success) {
@@ -447,7 +416,6 @@ void run_download(const DownloadJob &job) {
 		}
 	}
 
-finalize:
 	{
 		u64 size = file_size(tmp_path);
 		if (size == 0) {
@@ -456,11 +424,6 @@ finalize:
 		if (size == 0) {
 			remove(tmp_path.c_str());
 			set_error(id, "The downloaded file is empty");
-			return;
-		}
-		if (attempt.resume_from > 0 && total_bytes > 0 && size != total_bytes) {
-			// Keep the part file. The next try continues from it.
-			set_error(id, "The download stopped before the end. Try again to continue it.");
 			return;
 		}
 
@@ -557,10 +520,25 @@ void DownloadManager_exit(void) {
 	state_lock.unlock();
 }
 
-bool DownloadManager_start(const std::string &url, const std::string &title, const std::string &video_id) {
+bool DownloadManager_start(const std::string &url, const std::string &title, const std::string &video_id,
+                           u64 expected_size) {
 	if (url.empty() && video_id.empty()) {
 		return false;
 	}
+
+	// Refuse before any data moves when the card cannot hold the rest.
+	// A kept part file already holds part of the space.
+	u64 needed = 0;
+	if (expected_size > 0) {
+		u64 part = file_size(part_path_for(make_safe_id(video_id)));
+		needed = expected_size > part ? expected_size - part : 0;
+	}
+	u64 free_space = get_free_space();
+	if (needed > free_space) {
+		set_error(make_safe_id(video_id), NO_SPACE_ERROR);
+		return false;
+	}
+
 	state_lock.lock();
 	if (running || pending_job_ready) {
 		state_lock.unlock();
@@ -621,6 +599,10 @@ std::string DownloadManager_get_last_error(void) {
 	std::string error = last_error;
 	state_lock.unlock();
 	return error;
+}
+
+bool DownloadManager_last_error_is_no_space(const std::string &video_id) {
+	return DownloadManager_get_last_error_for(video_id) == NO_SPACE_ERROR;
 }
 
 std::string DownloadManager_get_last_error_for(const std::string &video_id) {

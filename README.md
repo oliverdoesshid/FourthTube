@@ -54,7 +54,7 @@ The name is derived from the fact that it is the fourth YouTube client on 3DS, f
 
 [Open the full-size QR code image](images/fork-qr-code.png)
 
-The code downloads the `FourthTube.cia` file from the `downloads-v2` release of this fork. It does not install the upstream app.  
+The code downloads the `FourthTube.cia` file from the `downloads-v3` release of this fork. It does not install the upstream app.  
 If FBI cannot read the code on the screen, open the full-size image and scan it again.  
 You can also download the CIA from the [Releases page](https://github.com/oliverdoesshid/FourthTube/releases) and copy it to your SD card.  
 The download features are new. Please report problems on this fork's Issues page.
@@ -82,6 +82,7 @@ The download features are new. Please report problems on this fork's Issues page
  - Open the Downloads screen from Settings > Data > Downloads (SD card).
  - Play a downloaded video without a network connection.
  - A stopped download keeps its part file, and the next try continues it.
+ - The download button shows the file size. The download refuses to start when the SD card is too full.
  - Delete a downloaded video from the SD card.
  - Use Piped or Invidious when YouTube blocks the direct stream with HTTP 403.
 

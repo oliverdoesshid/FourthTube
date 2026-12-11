@@ -3,6 +3,7 @@
 #include <string>
 #include <map>
 #include <functional>
+#include <cstdint>
 
 struct YouTubeChannelSuccinct {
 	std::string name;
@@ -74,6 +75,7 @@ struct YouTubeVideoDetail {
 	std::string audio_stream_url;
 	std::map<int, std::string> video_stream_urls; // first : video size (144p, 240p, 360p ...)
 	std::string both_stream_url;
+	uint64_t both_stream_length = 0; // size of the itag 18 file, 0 when unknown
 	int duration_ms;
 	bool is_livestream;
 	enum class LivestreamType {

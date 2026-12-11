@@ -369,8 +369,14 @@ debug_info_view =
 		return std::string("DOWNLOAD (BUSY)");
 	}
 	if (DownloadManager_find_file(id) != "") return std::string("DOWNLOADED (TAP AGAIN)");
+	if (DownloadManager_last_error_is_no_space(id)) return std::string("NO SD SPACE");
 	if (DownloadManager_get_last_error_for(id) != "") return std::string("DOWNLOAD FAILED (RETRY)");
 	if (id.empty()) return std::string("DOWNLOAD N/A");
+	if (cur_video_info.both_stream_length > 0) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "DOWNLOAD VIDEO (%.1fMB)", cur_video_info.both_stream_length / 1000000.0);
+		return std::string(buf);
+	}
 	return std::string("DOWNLOAD VIDEO");
 	                                  })
 	                                  ->set_x_alignment(TextView::XAlign::CENTER)
@@ -388,7 +394,8 @@ debug_info_view =
 	if (DownloadManager_is_running()) {
 		if (DownloadManager_get_job_id() == cur_video_info.id) DownloadManager_cancel();
 	} else if (!cur_video_info.id.empty()) {
-		DownloadManager_start(cur_video_info.both_stream_url, cur_video_info.title, cur_video_info.id);
+		DownloadManager_start(cur_video_info.both_stream_url, cur_video_info.title, cur_video_info.id,
+		                      cur_video_info.both_stream_length);
 	}
 	var_need_refresh = true;
 	                                  }),

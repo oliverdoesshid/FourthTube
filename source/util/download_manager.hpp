@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <3ds.h>
 
 /*
  * Saves a video stream (one MP4 file with picture and sound) to
@@ -13,9 +14,14 @@
 bool DownloadManager_init(void);
 void DownloadManager_exit(void);
 
-// Starts a download. Returns false when another download is running or the
-// URL is empty.
-bool DownloadManager_start(const std::string &url, const std::string &title, const std::string &video_id);
+// Starts a download. Returns false when another download is running, the
+// URL is empty, or the SD card has no room for the missing bytes.
+// expected_size is the full file size, or 0 when it is not known.
+bool DownloadManager_start(const std::string &url, const std::string &title, const std::string &video_id,
+                           u64 expected_size);
+
+// True when the last error for this video is the no-space refusal.
+bool DownloadManager_last_error_is_no_space(const std::string &video_id);
 
 void DownloadManager_cancel(void);
 bool DownloadManager_is_running(void);
