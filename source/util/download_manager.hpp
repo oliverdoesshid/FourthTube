@@ -23,6 +23,9 @@ bool DownloadManager_start(const std::string &url, const std::string &title, con
 // True when the last error for this video is the no-space refusal.
 bool DownloadManager_last_error_is_no_space(const std::string &video_id);
 
+// Free bytes on the SD card, or 0 when the value is not known.
+u64 DownloadManager_get_free_space(void);
+
 void DownloadManager_cancel(void);
 bool DownloadManager_is_running(void);
 

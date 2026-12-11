@@ -111,6 +111,12 @@ static void rebuild(void) {
 	                        std::string("Tap a file to play it. Downloads use about 360p.")})
 	                    ->set_font_size(0.45, DEFAULT_FONT_INTERVAL)
 	                    ->set_get_text_color([]() { return LIGHT0_TEXT_COLOR; }));
+	u64 free_space = DownloadManager_get_free_space();
+	std::string free_text = free_space == 0 ? std::string("SD free: unknown") : "SD free: " + format_size(free_space);
+	views.push_back((new TextView(0, 0, 320, DEFAULT_FONT_INTERVAL))
+	                    ->set_text((std::function<std::string()>) [free_text]() { return free_text; })
+	                    ->set_font_size(0.45, DEFAULT_FONT_INTERVAL)
+	                    ->set_get_text_color([]() { return LIGHT0_TEXT_COLOR; }));
 	views.push_back((new RuleView(0, 0, 320, 2)));
 
 	if (entries.empty()) {

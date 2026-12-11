@@ -605,6 +605,11 @@ bool DownloadManager_last_error_is_no_space(const std::string &video_id) {
 	return DownloadManager_get_last_error_for(video_id) == NO_SPACE_ERROR;
 }
 
+u64 DownloadManager_get_free_space(void) {
+	u64 free_space = get_free_space();
+	return free_space == (u64)-1 ? 0 : free_space;
+}
+
 std::string DownloadManager_get_last_error_for(const std::string &video_id) {
 	state_lock.lock();
 	std::string error;
