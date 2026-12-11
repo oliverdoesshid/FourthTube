@@ -44,9 +44,19 @@ It does not run any JavaScript code or render HTML/CSS, so it's significantly fa
 
 The name is derived from the fact that it is the fourth YouTube client on 3DS, following the official YouTube app (discontinued), then the New 3DS browser, and ThirdTube.  
 
-## Download
-This fork has no prebuilt files yet. Build it with the instructions below.  
-Do not use the upstream QR code: it installs the upstream app, without the download features.  
+## Install with FBI (QR code)
+
+1. Open FBI on your 3DS.
+2. Select **Remote Install**, then **Scan QR Code**.
+3. Scan the code below.
+
+<img src="images/fork-qr-code.png" width="300" height="300">
+
+[Open the full-size QR code image](images/fork-qr-code.png)
+
+The code downloads the `FourthTube.cia` file from the `downloads-v1` release of this fork. It does not install the upstream app.  
+If FBI cannot read the code on the screen, open the full-size image and scan it again.  
+You can also download the CIA from the [Releases page](https://github.com/oliverdoesshid/FourthTube/releases) and copy it to your SD card.  
 The download features are new. Please report problems on this fork's Issues page.
 
 ## Screenshots
